@@ -7,11 +7,6 @@
 #include "Data/Presets.h"
 #include "TullyLogoData.h"
 #include <juce_cryptography/juce_cryptography.h>
-#include <openssl/sha.h>
-#include <openssl/bio.h>
-#include <openssl/evp.h>
-#include <openssl/pem.h>
-#include <openssl/rsa.h>
 #include <vector>
 #include <string>
 
@@ -90,54 +85,7 @@ void Scope::paint (juce::Graphics& g)
 }
 
 //============================================================================== licence helpers (unchanged)
-static const char* publicKeyPEM = R"(
------BEGIN PUBLIC KEY-----
-MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyzN/UB8uXAusctvP6bi/
-ZXjOQgwrLyOqQRS9hnwBRo+8OAxzKOrsWZPaV30ornhoai/Y91V6Io2utbJT3ifw
-fesSgrXhjQxbjy/z0kwLmy763IUlFQCpA2LxAM0ygNW3pOdEgpyH9y7qRV0XiwvL
-ERXZKT+Z6ZZXgt0AddVIWNytrxjq1VJ4yf2BDDLgr6hFY5sXGxNJYLHk2FCD7ouv
-d7gYDqzaNkmrIpFrSYgmC0eYSIROnsqHRgOrecD81bsLvoVMH4MTfc3lXidOGk2M
-wWECqb74JhlHQTnxW4UGe1TNpnf+scMjQspOIWoO0qkh8L2gqER+ozPzNb9Sv7/q
-nwIDAQAB
------END PUBLIC KEY-----
-)";
-static const std::string appKey = "fa05f2e9f19c930dd3ae310c33adf5b334dbdea56f8cefb5a10101d61e7469c9";
-static const juce::File licenseFile = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-    .getChildFile("AncientVoices").getChildFile("license.dat");
-static void saveLicenseStatus(bool v) { licenseFile.create(); licenseFile.replaceWithText(v ? "valid" : "invalid"); }
-static RSA* loadPublicKey() { BIO* b = BIO_new_mem_buf(publicKeyPEM, -1); RSA* k = PEM_read_bio_RSA_PUBKEY(b, NULL, NULL, NULL); BIO_free(b); return k; }
-static std::vector<unsigned char> decodeBase64Impl(const std::string& s) {
-    BIO* bio = BIO_new_mem_buf(s.data(), -1);
-    BIO* b64 = BIO_new(BIO_f_base64());
-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
-    bio = BIO_push(b64, bio);
-    RSA* pk = loadPublicKey();
-    std::vector<unsigned char> out(pk ? RSA_size(pk) : 256);
-    int n = BIO_read(bio, out.data(), (int)out.size());
-    if (n > 0) out.resize(n); else out.clear();
-    BIO_free_all(bio);
-    if (pk) RSA_free(pk);
-    return out;
-}
-static bool verifySignature(const std::string& data, const std::string& sig) {
-    RSA* pk = loadPublicKey();
-    if (!pk) return false;
-    auto bin = decodeBase64Impl(sig);
-    if (bin.empty()) { RSA_free(pk); return false; }
-    EVP_PKEY* pkey = EVP_PKEY_new();
-    EVP_PKEY_assign_RSA(pkey, pk);
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    EVP_PKEY_CTX* pctx = NULL;
-    bool ok = false;
-    if (EVP_DigestVerifyInit(ctx, &pctx, EVP_sha256(), NULL, pkey) == 1 &&
-        EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1 &&
-        EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, -1) == 1 &&
-        EVP_DigestVerifyUpdate(ctx, data.c_str(), data.size()) == 1)
-        ok = (EVP_DigestVerifyFinal(ctx, bin.data(), bin.size()) == 1);
-    EVP_MD_CTX_free(ctx);
-    EVP_PKEY_free(pkey);
-    return ok;
-}
+// (1.x RSA serial-key code removed in 2.0: activation is TullyLicence.h; this code was never called and pulled OpenSSL into the bundle)
 
 
 void AncientVoicesAudioProcessorEditor::configureKnob(juce::Slider& s, juce::Label& lbl, const juce::String& name,
@@ -321,14 +269,6 @@ bool AncientVoicesAudioProcessorEditor::isLicenseValid()
         .getChildFile("AncientVoices").getChildFile("license.dat");
     return lf.existsAsFile() && lf.loadFileAsString().trim() == "valid";
 }
-bool AncientVoicesAudioProcessorEditor::validateLicenseKey(const juce::String& u, const juce::String& k)
-{
-    if (isLicenseValid()) return true;
-    bool ok = verifySignature(appKey + u.toStdString(), k.trim().toStdString());
-    if (ok) { saveLicenseStatus(true); audioProcessor.setLicenseStatus(true); refreshUIAfterLicenseValidation(); }
-    else    { saveLicenseStatus(false); }
-    return ok;
-}
 void AncientVoicesAudioProcessorEditor::getSerialKeyFromUser(std::function<void(juce::String, juce::String)> cb, bool isRetry)
 {
     auto aw = std::make_unique<juce::AlertWindow>("Ancient Voices License",
@@ -352,7 +292,7 @@ void AncientVoicesAudioProcessorEditor::storeValidSerial()
 { audioProcessor.getApplicationProperties().getUserSettings()->setValue("isValidSerial", true);
   audioProcessor.getApplicationProperties().getUserSettings()->saveIfNeeded(); }
 std::vector<unsigned char> AncientVoicesAudioProcessorEditor::decodeBase64(const juce::String& s)
-{ return decodeBase64Impl(s.toStdString()); }
+{ juce::MemoryOutputStream m; juce::Base64::convertFromBase64 (m, s); auto* d = static_cast<const unsigned char*> (m.getData()); return { d, d + m.getDataSize() }; }
 
 void AncientVoicesAudioProcessorEditor::updateWaveforms()
 {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include "TullyLicence.h"
 #include <vector>
 #include <complex>
 #include <map>
@@ -59,7 +60,12 @@ public:
     std::vector<float> getLastInputSamples();
     std::vector<float> getLastOutputSamples();
     // Declare maxAllowedDelay as a member variable
-       float maxAllowedDelay;private:
+       float maxAllowedDelay;
+    // the host's bypass: the sound delayed by the reported latency, so the track stays in time
+    void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer&) override { unlicensedDelay.process (b); }
+
+private:
+    tully::LatencyPassThrough unlicensedDelay;   // unlicensed / host-bypassed pass-through, delayed by the latency
     // Buffers to store recent audio data
     std::vector<float> lastInputSamples;
     std::vector<float> lastOutputSamples;

@@ -3,12 +3,6 @@
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include "TullyNeon.h"
-#include <openssl/pem.h>
-#include <openssl/rsa.h>
-#include <openssl/evp.h>
-#include <openssl/sha.h>
-#include <openssl/bio.h>
-#include <openssl/err.h>
 
 namespace avui
 {
@@ -83,7 +77,6 @@ private:
 
     bool isLicenseValid();
     void getSerialKeyFromUser(std::function<void(juce::String, juce::String)> cb, bool isRetry);
-    bool validateLicenseKey(const juce::String& userID, const juce::String& key);
     bool hasValidSerialStored();
     void storeValidSerial();
     void refreshUIAfterLicenseValidation();

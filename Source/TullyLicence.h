@@ -35,6 +35,12 @@ public:
        #ifndef TULLY_FORCE_UNLICENSED
         testHarness = juce::PluginHostType::jucePlugInClientCurrentWrapperType == juce::AudioProcessor::wrapperType_Undefined;
        #endif
+       #if defined (TULLY_QA_UNLOCK) && TULLY_QA_UNLOCK
+        // internal QA builds only (cmake -DCMAKE_CXX_FLAGS=-DTULLY_QA_UNLOCK=1, in build-qa/): no activation needed so the
+        // test host can exercise the real AU/VST3. The marker lets the release scripts refuse to ship such a binary.
+        static volatile const char* qaMarker = "TULLY-QA-UNLOCKED-NOT-FOR-RELEASE";
+        testHarness = qaMarker != nullptr;
+       #endif
         check();
     }
 
@@ -239,4 +245,35 @@ inline void addActivation (juce::Component& editor)
     if (! licence().ok() && ! licence().check())
         new ActivationOverlay (editor);   // owned by the editor: deletes itself with it, or once activated
 }
+
+// Before activation a plug-in passes the sound through untouched - but a plug-in that reports latency must delay that
+// pass-through by the same amount, or the host (which compensates for the latency) plays the track early.
+//   prepareToPlay:            unlicensedDelay.prepare (numChannels, latencySamples);
+//   processBlock (unlicensed): unlicensedDelay.process (buffer); return;
+class LatencyPassThrough
+{
+public:
+    void prepare (int numChannels, int latencySamples)
+    {
+        lat = juce::jmax (0, latencySamples);
+        buf.setSize (juce::jmax (1, numChannels), lat + 1);
+        buf.clear(); pos = 0;
+    }
+    void process (juce::AudioBuffer<float>& io) noexcept
+    {
+        if (lat <= 0) return;
+        const int n = io.getNumSamples(), nch = juce::jmin (io.getNumChannels(), buf.getNumChannels()), size = buf.getNumSamples();
+        for (int c = 0; c < nch; ++c)
+        {
+            float* d = io.getWritePointer (c); float* r = buf.getWritePointer (c);
+            int p = pos;
+            for (int i = 0; i < n; ++i) { r[p] = d[i]; p = (p + 1) % size; d[i] = r[p]; }
+        }
+        pos = (pos + n) % size;
+    }
+private:
+    juce::AudioBuffer<float> buf;
+    int lat = 0, pos = 0;
+};
+
 }

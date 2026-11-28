@@ -312,6 +312,7 @@ void AncientVoicesAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
         lastSemis = 0.0f; shiftBlend = 0.0f; harmBlend = 0.0f; harmRunning = false;
         lastAmp = 1.0f; lastPanL = lastPanR = 1.0f;
         setLatencySamples (engineLatency);
+        unlicensedDelay.prepare (juce::jmax (getTotalNumInputChannels(), getTotalNumOutputChannels()), getLatencySamples());
         //DBG("rubberBandStretcher latency: " << latencySamples << " samples.");
 
         // Initialize AbstractFifo for harmonizer buffer
@@ -422,7 +423,7 @@ void AncientVoicesAudioProcessor::setLicenseStatus(bool status) {
 }
 void AncientVoicesAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
-    if (! tully::licence().ok()) return;   // not activated yet: the sound passes through untouched
+    if (! tully::licence().ok()) { unlicensedDelay.process (buffer); return; }   // not activated yet: the sound passes through untouched
 
     // Every DSP stage is prepared for samplesPerBlock. Some hosts (offline bounce,
     // certain AU hosts) send larger blocks than they announced: process those in

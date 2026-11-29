@@ -7,7 +7,6 @@
 //
 //    LFO                 — sine / triangle / saw / random-stepped
 //    EnvelopeFollower    — RMS + attack/release smoothing
-//    FormantShifter      — RubberBand-based formant shift, independent of pitch
 //    ModMatrix           — minimal routing from sources → param destinations
 //
 //  All classes are self-contained and do not alter any existing
@@ -19,7 +18,6 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include <rubberband/RubberBandStretcher.h>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -205,82 +203,6 @@ private:
     float  depth         = 0.0f;
 };
 
-// ============================================================
-// FormantShifter — dedicated RubberBand stretcher with
-// OptionFormantPreserved, used to shift formants independently
-// of pitch. Semitone-valued input; 0 = neutral (bypass).
-// ============================================================
-class FormantShifter
-{
-public:
-    void prepare (double sampleRate_, int numChannels_)
-    {
-        sampleRate  = sampleRate_;
-        numChannels = juce::jmax (1, numChannels_);
-        rebuild();
-    }
-
-    void reset()
-    {
-        if (stretcher) stretcher->reset();
-    }
-
-    void setShiftSemitones (float semitones) noexcept
-    {
-        targetSemitones = semitones;
-    }
-
-    bool isBypass() const noexcept
-    {
-        return std::fabs (targetSemitones) < 0.01f;
-    }
-
-    // Process in-place. Buffer channel count must match numChannels given to prepare();
-    // if it doesn't, we rebuild.
-    void process (juce::AudioBuffer<float>& buffer)
-    {
-        if (isBypass() || sampleRate <= 0.0) return;
-        if (buffer.getNumChannels() != numChannels)
-        {
-            numChannels = buffer.getNumChannels();
-            rebuild();
-        }
-        if (stretcher == nullptr) return;
-
-        // RubberBand: setFormantScale operates in frequency ratio, not semitones
-        const double scale = std::pow (2.0, (double) targetSemitones / 12.0);
-        stretcher->setFormantScale (scale);
-
-        const int ns = buffer.getNumSamples();
-        stretcher->process (buffer.getArrayOfWritePointers(), (size_t) ns, false);
-
-        int available = (int) stretcher->available();
-        if (available <= 0) return;
-        if (available > ns) available = ns;
-        stretcher->retrieve (buffer.getArrayOfWritePointers(), (size_t) available);
-    }
-
-private:
-    void rebuild()
-    {
-        if (sampleRate <= 0.0 || numChannels <= 0)
-        {
-            stretcher.reset();
-            return;
-        }
-        using RB = RubberBand::RubberBandStretcher;
-        const auto opts = RB::OptionProcessRealTime
-                        | RB::OptionPitchHighQuality
-                        | RB::OptionFormantPreserved;
-        stretcher = std::make_unique<RB> ((size_t) sampleRate, (size_t) numChannels, opts);
-        stretcher->setPitchScale (1.0);   // pitch stays neutral; only formant moves
-    }
-
-    std::unique_ptr<RubberBand::RubberBandStretcher> stretcher;
-    double sampleRate   = 0.0;
-    int    numChannels  = 2;
-    float  targetSemitones = 0.0f;
-};
 
 // ============================================================
 // ModMatrix — resolves LFO + envelope sources into param deltas.

@@ -2,11 +2,11 @@
 #include <juce_dsp/juce_dsp.h>
 #include "TullyLicence.h"
 #include "PluginProcessor.h"
+#include "NeuralChoir.h"
 #include "PluginEditor.h"
 #include "Data/Presets.h"
 #include "Data/ProfileTrims.h"
 #include <unistd.h>
-#include <rubberband/RubberBandStretcher.h>
 
 //======================================================================nois========
 AncientVoicesAudioProcessor::AncientVoicesAudioProcessor()
@@ -46,19 +46,21 @@ AncientVoicesAudioProcessor::AncientVoicesAudioProcessor()
     userDrive  = apvts.getRawParameterValue("USER_DRIVE");
     userOutput = apvts.getRawParameterValue("USER_OUTPUT");
     userPitch  = apvts.getRawParameterValue("USER_PITCH");
+    pNeural    = apvts.getRawParameterValue("NEURAL");
+    pChant     = apvts.getRawParameterValue("CHANT");
+    pSinger    = apvts.getRawParameterValue("SINGER");
+    neural = std::make_unique<AV3::NeuralChoir>();
+    neural->setRequestProvider ([this] { pushNeuralRequest(); });
 
     appProperties.setStorageParameters(options);}
 
 AncientVoicesAudioProcessor::~AncientVoicesAudioProcessor()
 {
+    aliveToken.reset();
+    neural.reset();   // stops its timer, its singer and its analysis first
+
     ////DBG("Destroying AncientVoicesAudioProcessor...");
 
-    // Clean up RubberBandStretcher if it exists
-    if (rubberBandStretcher != nullptr)
-    {
-        rubberBandStretcher.reset(); // Explicitly release unique pointer resources
-        //DBG("RubberBandStretcher destroyed.");
-    }
 
     // Clear DSP modules
     resetDSPModules();
@@ -103,6 +105,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout AncientVoicesAudioProcessor:
     params.push_back(std::make_unique<juce::AudioParameterFloat>("USER_DRIVE",  "Drive",  0.0f, 1.0f, 0.5f));
     params.push_back(std::make_unique<juce::AudioParameterFloat>("USER_OUTPUT", "Output", 0.0f, 2.0f, 1.0f));
     params.push_back(std::make_unique<juce::AudioParameterFloat>("USER_PITCH",  "Pitch",  -12.0f, 12.0f, 0.0f));
+    // 2.0: the voice is sung by the neural singer (VocalScribe's engine) once a take has been learned
+    params.push_back(std::make_unique<juce::AudioParameterBool>("NEURAL", "Neural Voice", true));
+    params.push_back(std::make_unique<juce::AudioParameterChoice>("CHANT",  "Chant",  AV3::chantNames(), 0));
+    params.push_back(std::make_unique<juce::AudioParameterChoice>("SINGER", "Singer", AV3::singerNames(), 0));
 
     return { params.begin(), params.end() };
 }
@@ -166,6 +172,8 @@ void AncientVoicesAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
     }
     this->sampleRate = sampleRate;
     preparedBlockSize = juce::jmax (1, samplesPerBlock);
+    neural->prepare (sampleRate);
+    neuralVoice.setSize (2, juce::jmax (1, samplesPerBlock), false, true, false);
 
     juce::dsp::ProcessSpec spec;
     spec.sampleRate = sampleRate;
@@ -234,34 +242,6 @@ void AncientVoicesAudioProcessor::prepareToPlay(double sampleRate, int samplesPe
         bool isRealTime = (sampleRate == 44100 || sampleRate == 48000);
         bool lastIsRealTime = isRealTime;
 
-        // Initialize RubberBandStretcher based on real-time or offline settings
-        if (rubberBandStretcher == nullptr || sampleRate != sampleRate || isRealTime != isRealTime)
-        {
-            sampleRate = sampleRate;
-            lastIsRealTime = isRealTime;
-
-            RubberBand::RubberBandStretcher::Options options = RubberBand::RubberBandStretcher::OptionProcessRealTime;
-            if (isRealTime) {
-                options |= RubberBand::RubberBandStretcher::OptionWindowShort; // Short window for low latency
-                //DBG("Configuring RubberBandStretcher for real-time performance.");
-            } else {
-                options |= RubberBand::RubberBandStretcher::OptionProcessOffline |
-                           RubberBand::RubberBandStretcher::OptionWindowLong |
-                           RubberBand::RubberBandStretcher::OptionPhaseIndependent;
-                //DBG("Configuring RubberBandStretcher for offline processing.");
-            }
-
-            rubberBandStretcher = std::make_unique<RubberBand::RubberBandStretcher>(
-                static_cast<size_t>(sampleRate),
-                numInputChannels,
-                options
-            );
-            //DBG("Initialized rubberBandStretcher with " << (isRealTime ? "real-time" : "offline") << " options.");
-        }
-
-        // Reset and configure rubberBandStretcher
-        rubberBandStretcher->reset();
-        rubberBandStretcher->setPitchScale(1.0f); // Neutral pitch scaling initially
 
         // ---- voice engine 1.1 ------------------------------------------------
         {
@@ -376,7 +356,6 @@ void AncientVoicesAudioProcessor::initializeDSPModules(const juce::dsp::ProcessS
         // --- Session 1 modules ---
         lfo1.prepare(spec.sampleRate);
         envFollower.prepare(spec.sampleRate);
-        formantShifter.prepare(spec.sampleRate, (int) spec.numChannels);
 
         // --- Session 2 modules ---
         multiTap.prepare(spec.sampleRate, (int) spec.maximumBlockSize);
@@ -465,6 +444,17 @@ void AncientVoicesAudioProcessor::processBlockSlice(juce::AudioBuffer<float>& bu
         dryAlign.process (view, engineLatency);
     }
     auto& dryBuffer = dryAligned;
+
+    // 2.0: the host's clock, for the neural take (learned and sung on the song's timeline)
+    double& hostSec = blockHostSec; bool& hostPlaying = blockHostPlaying;
+    hostSec = 0.0; hostPlaying = false;
+    if (auto* ph = getPlayHead())
+        if (auto pos = ph->getPosition())
+        {
+            hostPlaying = pos->getIsPlaying();
+            if (auto ts = pos->getTimeInSeconds()) hostSec = *ts;
+        }
+    neural->capture (buffer, juce::jmin (numInputChannels, numChannels), hostSec, hostPlaying);
     // Logging start of processBlock
     //DBG("==> 1 Processing block with " << numOutputChannels << " output channels and " << numSamples << " samples.");
 
@@ -2413,9 +2403,28 @@ void AncientVoicesAudioProcessor::applyProfileEffects(juce::AudioBuffer<float>& 
                semis += drift.next (buffer.getNumSamples(), tune ? 0.0f : currentProfile.instabilityDepth * 1.5f);
                semis = juce::jlimit (-12.0f, 12.0f, semis);   // the engine is measured for +/- one octave
 
-               applyVoiceStage (buffer, semis,
-                                currentProfile.formantShiftSemitones + modded.formantOffsetSemi,
-                                currentProfile.harmonizerAmount, tune);
+               // 2.0: with a neural take the singer IS the voice: it has already sung this style's pitch, formant and
+               // harmony, so the live shifter is skipped. It plays the engine latency behind the host clock, in line
+               // with the (latency-delayed) dry signal. While LISTEN is on, the live voice is heard.
+               bool sung = false;
+               if (pNeural != nullptr && pNeural->load() > 0.5f && ! neural->isListening()
+                   && neuralVoice.getNumSamples() >= buffer.getNumSamples() && buffer.getNumChannels() <= neuralVoice.getNumChannels())
+               {
+                   juce::AudioBuffer<float> v (neuralVoice.getArrayOfWritePointers(), buffer.getNumChannels(), buffer.getNumSamples());
+                   if (neural->play (v, blockHostSec - (double) engineLatency / juce::jmax (1.0, getSampleRate()), blockHostPlaying))
+                   {
+                       for (int ch = 0; ch < buffer.getNumChannels(); ++ch) buffer.copyFrom (ch, 0, v, ch, 0, buffer.getNumSamples());
+                       sung = true;
+                   }
+               }
+               if (! sung)
+               {
+                   if (neuralWasPlaying) { mainShifter.reset(); formantStage.reset(); harmShifterA.reset(); harmShifterB.reset(); harmRunning = false; }
+                   applyVoiceStage (buffer, semis,
+                                    currentProfile.formantShiftSemitones + modded.formantOffsetSemi,
+                                    currentProfile.harmonizerAmount, tune);
+               }
+               neuralWasPlaying = sung;
 
                // Tremolo / auto-pan: ramped across the block so there are no steps
                {
@@ -2900,78 +2909,6 @@ void AncientVoicesAudioProcessor::applyDistortionEffect(juce::AudioBuffer<float>
 }
 //---------------------------- PITCH SHIFTING ------------------------
 
-#include <rubberband/RubberBandStretcher.h>
-// Assuming RubberBand is included and initialized properly in your project
-void AncientVoicesAudioProcessor::applyRubberBandPitchShift(juce::AudioBuffer<float>& buffer, float pitchShiftAmount)
-{
-    static double lastSampleRate = getSampleRate();
-    static int lastChannelCount = buffer.getNumChannels();
-
-    try
-    {
-        //DBG("Starting applyRubberBandPitchShift...");
-        
-        // Check buffer validity
-        if (buffer.getNumSamples() <= 0 || buffer.getNumChannels() <= 0)
-        {
-            //DBG("Invalid buffer: zero samples or channels.");
-            return;
-        }
-
-        // Reinitialize RubberBandStretcher if sample rate or channel count has changed
-        if (!rubberBandPitchShifter || lastSampleRate != getSampleRate() || lastChannelCount != buffer.getNumChannels())
-        {
-            //DBG("Reinitializing RubberBandStretcher due to sample rate or channel count change.");
-            rubberBandPitchShifter = std::make_unique<RubberBand::RubberBandStretcher>(
-                getSampleRate(),
-                buffer.getNumChannels(),
-                RubberBand::RubberBandStretcher::OptionProcessRealTime | RubberBand::RubberBandStretcher::OptionPitchHighQuality
-            );
-
-            // Update last known values
-            lastSampleRate = getSampleRate();
-            lastChannelCount = buffer.getNumChannels();
-        }
-
-        // Set pitch shift scale
-        float pitchScale = std::pow(2.0f, pitchShiftAmount / 12.0f);
-        //DBG("Setting pitch scale to: " << pitchScale);
-        rubberBandPitchShifter->setPitchScale(pitchScale);
-
-        // Process the audio buffer
-        //DBG("Processing audio buffer with " << buffer.getNumSamples() << " samples.");
-        rubberBandPitchShifter->process(buffer.getArrayOfWritePointers(), buffer.getNumSamples(), false);
-
-        // Retrieve available samples without exceeding buffer size
-        int available = rubberBandPitchShifter->available();
-        //DBG("Available samples: " << available);
-
-        if (available > buffer.getNumSamples())
-        {
-            available = buffer.getNumSamples(); // Limit to buffer size
-        }
-
-        if (available > 0)
-        {
-            //DBG("Retrieving " << available << " samples from RubberBandStretcher.");
-            rubberBandPitchShifter->retrieve(buffer.getArrayOfWritePointers(), available);
-        }
-        else
-        {
-            //DBG("No available samples to retrieve.");
-        }
-
-        //DBG("applyRubberBandPitchShift completed successfully.");
-    }
-    catch (const std::exception& e)
-    {
-        //DBG("Exception in applyRubberBandPitchShift: " << e.what());
-    }
-    catch (...)
-    {
-        //DBG("Unknown exception in applyRubberBandPitchShift.");
-    }
-}
 //==============================================================================
 
 void AncientVoicesAudioProcessor::applyDelayEffect(juce::AudioBuffer<float>& buffer, float delayAmount)
@@ -3297,111 +3234,6 @@ void AncientVoicesAudioProcessor::applyDynamicEQ(juce::AudioBuffer<float>& buffe
     }
 }
 
-void AncientVoicesAudioProcessor::applyFormantShifting(juce::AudioBuffer<float>& buffer, int profileIndex)
-{
-    //DBG("formant shifting called.");
-    float shiftInterval = 0.0f;  // Default: no shift
-
-    switch (profileIndex)
-    {
-        case 1:  // Alpha: Slight upward shift for airy sound
-            shiftInterval = 1.0f;  // 1 semitone up
-            break;
-        case 2:  // Beta: Upward shift for brightness
-            shiftInterval = 0.5f;  // Half a semitone up
-            break;
-        case 3:  // Gamma: Downward shift for deep sound
-            shiftInterval = -1.0f; // 1 semitone down
-            break;
-        case 4:  // Delta: Neutral, no shift
-            shiftInterval = 0.0f;  // No shift
-            break;
-        case 5:  // Epsilon: Upward shift for sharpness
-            shiftInterval = 2.0f;  // 2 semitones up
-            break;
-        case 6:  // Zeta: Mild upward shift for melodic sound
-            shiftInterval = 1.0f;
-            break;
-        case 7:  // Eta: Mid-range shift for rhythmic sound
-            shiftInterval = 0.5f;
-            break;
-        case 8:  // Theta: Downward shift for warmth
-            shiftInterval = -0.5f;
-            break;
-        case 9:  // Iota: Upward shift for clarity
-            shiftInterval = 1.5f;
-            break;
-        case 10: // Kappa: Downward shift for power
-            shiftInterval = -1.0f;
-            break;
-        case 11: // Lambda: Upward shift for spaciousness
-            shiftInterval = 2.0f;
-            break;
-        case 12: // Mu: Downward shift for warmth
-            shiftInterval = -1.5f;
-            break;
-        case 13: // Nu: Upward shift for brightness
-            shiftInterval = 0.5f;
-            break;
-        case 14: // Xi: Upward shift for ethereal quality
-            shiftInterval = 2.0f;
-            break;
-        case 15: // Omicron: Neutral, no shift
-            shiftInterval = 0.0f;
-            break;
-        case 16: // Pi: Upward shift for lively tone
-            shiftInterval = 1.0f;
-            break;
-        case 17: // Rho: Neutral, no shift
-            shiftInterval = 0.0f;
-            break;
-        case 18: // Sigma: Downward shift for layered tone
-            shiftInterval = -1.0f;
-            break;
-        case 19: // Tau: Upward shift for texture
-            shiftInterval = 1.5f;
-            break;
-        case 20: // Upsilon: Upward shift for sharpness
-            shiftInterval = 1.0f;
-            break;
-        case 21: // Phi: Downward shift for power
-            shiftInterval = -2.0f;
-            break;
-        case 22: // Chi: Slight upward shift for smoothness
-            shiftInterval = 0.5f;
-            break;
-        case 23: // Psi: Upward shift for clarity and articulation
-            shiftInterval = 1.0f;
-            break;
-        case 24: // Omega: Downward shift for deep, powerful sound
-            shiftInterval = -1.5f;
-            break;
-        case 25: // Alpha Beta: Balanced, slight upward shift
-            shiftInterval = 0.5f;
-            break;
-        case 26: // Gamma Delta: Downward shift for depth
-            shiftInterval = -1.0f;
-            break;
-        case 27: // Epsilon Zeta: Mild upward shift for clarity
-            shiftInterval = 1.0f;
-            break;
-        case 28: // Eta Theta: Mid-range shift for smooth, rhythmic tone
-            shiftInterval = 0.5f;
-            break;
-        case 29: // Iota Kappa: Slight upward shift for clarity and power
-            shiftInterval = 1.0f;
-            break;
-        case 30: // Lambda Mu: Downward shift for warmth and depth
-            shiftInterval = -1.0f;
-            break;
-        default:
-            break;
-    }
-
-    // Use your existing performFormantCorrectedPitchShifting method to handle the shift
-    applyRubberBandPitchShift(buffer, shiftInterval);
-}
-
 //==============================================================================
 bool AncientVoicesAudioProcessor::hasEditor() const { return true; }
 
@@ -3424,7 +3256,9 @@ void AncientVoicesAudioProcessor::getStateInformation (juce::MemoryBlock& destDa
     // copyState() flushes knob moves the APVTS has not written to its tree yet
     // (and is safe off the message thread); apvts.state could save stale values.
     juce::MemoryOutputStream stream(destData, true);
-    apvts.copyState().writeToStream(stream);
+    auto st = apvts.copyState();
+    st.setProperty ("neuralMelody", neural->melodyToString(), nullptr);   // 2.0: the take is sung again when the session opens
+    st.writeToStream(stream);
 }
 
 void AncientVoicesAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
@@ -3434,52 +3268,11 @@ void AncientVoicesAudioProcessor::setStateInformation (const void* data, int siz
     if (tree.isValid() && tree.hasType (apvts.state.getType()))   // ignore foreign / corrupt data
     {
         apvts.replaceState(tree);
+        const auto mel = tree.getProperty ("neuralMelody").toString();
+        if (mel.isNotEmpty())
+            juce::MessageManager::callAsync ([this, alive = std::weak_ptr<int> (aliveToken), mel]
+                                             { if (alive.lock()) neural->melodyFromString (mel); });
     }
-}
-void AncientVoicesAudioProcessor::applyHarmonization(juce::AudioBuffer<float>& buffer, float harmonizerAmount)
-{
-    //DBG("Entering applyHarmonization...");
-
-    if (rubberBandStretcher == nullptr)
-    {
-        //DBG("Error: rubberBandStretcher is null.");
-        return;
-    }
-
-    int numSamples = buffer.getNumSamples();
-    int numChannels = buffer.getNumChannels();
-
-    // Define three harmony intervals: major third (4 semitones), perfect fifth (7 semitones), and octave (-12 semitones)
-    std::vector<float> harmonyIntervals = { 4.0f, 7.0f, -12.0f };
-
-    // Prepare input data for RubberBandStretcher
-    std::vector<const float*> inputData(numChannels);
-    for (int channel = 0; channel < numChannels; ++channel)
-    {
-        inputData[channel] = buffer.getReadPointer(channel);
-    }
-
-    // Process the three harmonies
-    for (float interval : harmonyIntervals)
-    {
-        // Set pitch shift factor for the harmony
-        float pitchFactor = std::pow(2.0f, interval / 12.0f);
-        rubberBandStretcher->setPitchScale(pitchFactor);
-
-        // Process the buffer
-        rubberBandStretcher->process(inputData.data(), numSamples, false);
-
-        // Retrieve the processed samples
-        std::vector<float*> outputData(numChannels);
-        for (int channel = 0; channel < numChannels; ++channel)
-        {
-            outputData[channel] = buffer.getWritePointer(channel);
-        }
-
-        rubberBandStretcher->retrieve(outputData.data(), numSamples);
-    }
-
-    //DBG("Finished applying harmonization.");
 }
 //======================================================================
 void AncientVoicesAudioProcessor::applyLimiter(juce::AudioBuffer<float>& buffer)
@@ -3815,6 +3608,37 @@ void AncientVoicesAudioProcessor::applyVoiceStage (juce::AudioBuffer<float>& buf
         if (! wantHarm && harmBlend <= 0.0f) harmRunning = false;
     }
 }
+
+//==============================================================================
+// 2.0 neural voice
+void AncientVoicesAudioProcessor::pushNeuralRequest()   // NeuralChoir's timer (message thread)
+{
+    const int idx = juce::jlimit (0, (int) SoundProfile::NumProfiles - 1, (int) apvts.getRawParameterValue ("PROFILE_INDEX")->load());
+    auto it = profiles.find (static_cast<SoundProfile> (idx));
+    if (it == profiles.end()) return;
+    const auto& p = it->second;
+    AV3::SingStyle s;
+    s.semis = p.pitchShiftAmount + (userPitch != nullptr ? userPitch->load() : 0.0f);
+    s.formantSemis = p.formantShiftSemitones;
+    s.harmony = p.harmonizerAmount;
+    s.instability = p.instabilityDepth;
+    static const int starts[] = { 0, 10, 17, 24, 31, 39, 46, 53, 60, 1000 };
+    for (int c = 0; c < 9; ++c) if (idx >= starts[c] && idx < starts[c + 1]) s.category = c;
+    neural->setRequest (s, pChant != nullptr ? (int) pChant->load() : 0, pSinger != nullptr ? (int) pSinger->load() : 0);
+}
+void   AncientVoicesAudioProcessor::neuralListen()               { neural->startListening(); }
+void   AncientVoicesAudioProcessor::neuralStop()                 { neural->stopListening (true); }
+void   AncientVoicesAudioProcessor::neuralClear()                { neural->clearTake(); }
+bool   AncientVoicesAudioProcessor::neuralListening() const      { return neural->isListening(); }
+bool   AncientVoicesAudioProcessor::neuralBusy() const           { return neural->isBusy(); }
+bool   AncientVoicesAudioProcessor::neuralHasTake() const        { return neural->hasTake(); }
+juce::String AncientVoicesAudioProcessor::neuralStatus() const   { return neural->getStatus(); }
+bool   AncientVoicesAudioProcessor::neuralAvailable() const      { return AV3::NeuralChoir::available(); }
+bool   AncientVoicesAudioProcessor::neuralRuntimeOk() const      { return AV3::NeuralChoir::runtimeReady(); }
+int    AncientVoicesAudioProcessor::neuralMissingMB() const      { return AV3::NeuralChoir::missingVoiceMB(); }
+void   AncientVoicesAudioProcessor::neuralGetVoices()            { AV3::NeuralChoir::installVoices(); }
+bool   AncientVoicesAudioProcessor::neuralInstalling() const     { return AV3::NeuralChoir::installing(); }
+float  AncientVoicesAudioProcessor::neuralInstallProgress() const { return AV3::NeuralChoir::installProgress(); }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {

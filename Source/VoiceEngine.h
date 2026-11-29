@@ -5,7 +5,7 @@
 //  Clean, click-free replacements for the block-based effects
 //  in engine 1.0:
 //
-//    StreamingShifter  RubberBand pitch + formant with a fixed,
+//    StreamingShifter  in-house pitch + formant shifter (2.0) with a fixed,
 //                      reported latency (no raw/shifted splicing)
 //    HardTune          YIN pitch tracker -> semitone correction
 //    Doubler           two modulated taps, panned L/R
@@ -20,7 +20,7 @@
 #pragma once
 
 #include <JuceHeader.h>
-#include <rubberband/RubberBandStretcher.h>
+#include <array>
 #include <vector>
 #include <memory>
 #include <cmath>
@@ -68,156 +68,183 @@ private:
 };
 
 // ------------------------------------------------------------ StreamingShifter
-// Feeds RubberBand in small chunks, collects its output in a ring
-// that was pre-filled with `latency` samples of silence, and reads
-// the host block out of that ring. Output is therefore the input,
-// pitch/formant shifted, delayed by exactly getLatency() samples.
+// In-house pitch + formant shifter (2.0; replaces Rubber Band). A phase vocoder
+// (FFT N = 2048 at 44.1/48 kHz, 8x overlap) with the spectral envelope kept apart
+// from the fine structure (cepstral smoothing):
+//   Pitch   : the fine structure (the harmonics) moves by the pitch ratio, the
+//             envelope (the formants) stays: the voice keeps its own timbre.
+//   Formant : the pitch stays, the envelope is stretched by the formant ratio.
+// Output = input, shifted, delayed by exactly getLatency() samples (one frame,
+// plus any extra the caller asks for so several shifters line up). With no shift
+// the frames pass unchanged, so it is transparent at 0.
 class StreamingShifter
 {
 public:
-    // Pitch:   RubberBand R2, formant preserved. Robust when the pitch moves
-    //          (vibrato, drift, hard tune) - R3 glitches on ratio changes.
-    // Formant: RubberBand R3 at unity pitch, used only to move the formants.
     enum class Quality { Pitch, Formant };
 
-    // Measures the latency this engine needs at this rate (call before prepare).
-    static int measureLatency (double sr, Quality q)
-    {
-        // worst case over the pitch range we use (output needs more input when shifting)
-        int worst = 0;
-        const std::vector<double> scales = q == Quality::Pitch ? std::vector<double> { 0.5, 0.71, 1.0001, 1.41, 2.0 }
-                                                               : std::vector<double> { 1.0001 };
-        for (double scale : scales)
-        {
-            auto rb = make (sr, 1, q);
-            if (q == Quality::Pitch) rb->setPitchScale (scale);
-            else                     rb->setFormantScale (0.7);
-            std::vector<float> in (kChunk), out (16384);
-            float* op[1] = { out.data() };
-            const float* ip[1] = { in.data() };
-            juce::Random rnd (1);
-            long fill = 0, minFill = 0;
-            const int iters = (int) (0.6 * sr / kChunk);
-            for (int i = 0; i < iters; ++i)
-            {
-                for (auto& v : in) v = rnd.nextFloat() * 0.02f - 0.01f;
-                rb->process (ip, kChunk, false);
-                int av;
-                while ((av = (int) rb->available()) > 0)
-                    fill += (long) rb->retrieve (op, (size_t) juce::jmin (av, 16384));
-                fill -= kChunk;
-                minFill = juce::jmin (minFill, fill);
-            }
-            worst = juce::jmax (worst, (int) -minFill);
-        }
-        return worst + 256;   // safety margin
-    }
+    static int fftOrderFor (double sr) { return sr <= 50000.0 ? 11 : (sr <= 100000.0 ? 12 : 13); }
+    // latency this engine needs at this rate: one FFT frame
+    static int measureLatency (double sr, Quality) { return 1 << fftOrderFor (sr); }
 
-    void prepare (double sr, int numChannels, int maxBlock, int latencySamples, Quality q)
+    void prepare (double sr, int numChannels, int /*maxBlock*/, int latencySamples, Quality q)
     {
         sampleRate = sr;
-        channels = juce::jmax (1, numChannels);
+        channels = juce::jlimit (1, kMaxCh, numChannels);
         quality = q;
-        latency = latencySamples;
-        rb = make (sr, channels, q);
-        ringSize = juce::nextPowerOfTwo (latency + maxBlock + 32768);
-        ring.setSize (channels, ringSize);
-        scratch.setSize (channels, 8192);
-        inChunk.setSize (channels, kChunk);
+        order = fftOrderFor (sr); N = 1 << order; hop = N / kOverlap; bins = N / 2 + 1;
+        latency = juce::jmax (latencySamples, N);
+        extra = latency - N;
+        fft = std::make_unique<juce::dsp::FFT> (order);
+        win.assign ((size_t) N, 0.0f);
+        for (int i = 0; i < N; ++i) win[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) N);
+        olaScale = 1.0f / (0.375f * (float) kOverlap);          // sum of hann^2 over the overlaps
+        lifter = juce::jmax (8, (int) std::round (sr * 0.0011)); // envelope: quefrencies under 1.1 ms (formants, not harmonics)
+        for (int c = 0; c < kMaxCh; ++c)
+        {
+            inFifo[c].assign ((size_t) N, 0.0f); outAcc[c].assign ((size_t) (2 * N), 0.0f);
+            lastPhase[c].assign ((size_t) bins, 0.0f); sumPhase[c].assign ((size_t) bins, 0.0f);
+            delay[c].assign ((size_t) (extra + 1), 0.0f);
+        }
+        frame.assign ((size_t) (2 * N), 0.0f); cep.assign ((size_t) (2 * N), 0.0f);
+        mag.assign ((size_t) bins, 0.0f); freq.assign ((size_t) bins, 0.0f); env.assign ((size_t) bins, 1.0f);
+        flatOut.assign ((size_t) bins, 0.0f); freqOut.assign ((size_t) bins, 0.0f); logEnv.assign ((size_t) bins, 0.0f); logMag.assign ((size_t) bins, 0.0f);
         reset();
     }
 
     void reset()
     {
-        if (rb) rb->reset();
-        ring.clear();
-        readPos = 0;
-        writePos = latency;     // `latency` samples of silence already queued
-        underruns = 0;
-        lastScale = -1.0;
-        lastFormant = -1.0;
+        for (int c = 0; c < kMaxCh; ++c)
+        {
+            std::fill (inFifo[c].begin(), inFifo[c].end(), 0.0f); std::fill (outAcc[c].begin(), outAcc[c].end(), 0.0f);
+            std::fill (lastPhase[c].begin(), lastPhase[c].end(), 0.0f); std::fill (sumPhase[c].begin(), sumPhase[c].end(), 0.0f);
+            std::fill (delay[c].begin(), delay[c].end(), 0.0f);
+        }
+        fifoPos = 0; hopCount = 0; outRead = 0; delayPos = 0;
     }
 
     int getLatency() const noexcept { return latency; }
-    int getUnderruns() const noexcept { return underruns; }
+    int getUnderruns() const noexcept { return 0; }
 
     // in/out may alias. semis interpolated from start to end across the block.
     void process (const float* const* in, float* const* out, int numCh, int n,
                   float semisStart, float semisEnd, float formantSemis)
     {
-        if (rb == nullptr) return;
+        if (fft == nullptr) return;
         const int nc = juce::jmin (numCh, channels);
-        const int mask = ringSize - 1;
-
-        // absolute formant ratio wanted (1 = natural voice whatever the pitch)
-        const double fAbs = std::pow (2.0, (double) formantSemis / 12.0);
-
-        for (int off = 0; off < n; off += kChunk)
+        const float warp = quality == Quality::Formant ? std::pow (2.0f, formantSemis / 12.0f) : 1.0f;
+        for (int i = 0; i < n; ++i)
         {
-            const int m = juce::jmin (kChunk, n - off);
-            const float t = (off + 0.5f * m) / (float) n;
-            const double scale = std::pow (2.0, (double) (semisStart + (semisEnd - semisStart) * t) / 12.0);
-            if (quality == Quality::Pitch)
+            for (int c = 0; c < nc; ++c) inFifo[c][(size_t) fifoPos] = in[c][i];
+            fifoPos = (fifoPos + 1) % N;
+            if (++hopCount >= hop)
             {
-                if (std::abs (scale - lastScale) > 1e-7) { rb->setPitchScale (scale); lastScale = scale; }
+                hopCount = 0;
+                const float t = ((float) i + 0.5f) / (float) juce::jmax (1, n);
+                const float semis = quality == Quality::Pitch ? semisStart + (semisEnd - semisStart) * t : 0.0f;
+                processFrame (nc, std::pow (2.0f, semis / 12.0f), warp);
             }
-            else if (std::abs (fAbs - lastFormant) > 1e-6) { rb->setFormantScale (fAbs); lastFormant = fAbs; }
-
-            const float* ip[8];
-            for (int ch = 0; ch < channels; ++ch)
+            const int sz = 2 * N;
+            for (int c = 0; c < nc; ++c)
             {
-                inChunk.copyFrom (ch, 0, in[juce::jmin (ch, nc - 1)] + off, m);
-                ip[ch] = inChunk.getReadPointer (ch);
+                float y = outAcc[c][(size_t) outRead];
+                outAcc[c][(size_t) outRead] = 0.0f;
+                if (extra > 0) { auto& d = delay[c]; d[(size_t) delayPos] = y; y = d[(size_t) ((delayPos + 1) % (extra + 1))]; }
+                out[c][i] = y;
             }
-            rb->process (ip, (size_t) m, false);
-
-            int av;
-            while ((av = (int) rb->available()) > 0)
-            {
-                const int g = (int) rb->retrieve (scratch.getArrayOfWritePointers(), (size_t) juce::jmin (av, scratch.getNumSamples()));
-                for (int ch = 0; ch < channels; ++ch)
-                {
-                    const float* s = scratch.getReadPointer (ch);
-                    float* r = ring.getWritePointer (ch);
-                    int w = writePos;
-                    for (int i = 0; i < g; ++i) { r[w] = s[i]; w = (w + 1) & mask; }
-                }
-                writePos = (writePos + g) & mask;
-            }
+            if (extra > 0) delayPos = (delayPos + 1) % (extra + 1);
+            outRead = (outRead + 1) % sz;
         }
-
-        // read n samples
-        const int avail = (writePos - readPos) & mask;
-        const int take = juce::jmin (avail, n);
-        if (take < n) ++underruns;
-        for (int ch = 0; ch < nc; ++ch)
-        {
-            const float* r = ring.getReadPointer (ch);
-            float* o = out[ch];
-            int p = readPos;
-            for (int i = 0; i < take; ++i) { o[i] = r[p]; p = (p + 1) & mask; }
-            for (int i = take; i < n; ++i) o[i] = 0.0f;
-        }
-        readPos = (readPos + take) & mask;
     }
 
 private:
-    static constexpr int kChunk = 128;
+    static constexpr int kMaxCh = 8, kOverlap = 8, kEnvIters = 6;
 
-    static std::unique_ptr<RubberBand::RubberBandStretcher> make (double sr, int ch, Quality q)
+    static float wrap (float p) { return p - juce::MathConstants<float>::twoPi * std::floor ((p + juce::MathConstants<float>::pi) / juce::MathConstants<float>::twoPi); }
+
+    void processFrame (int nc, float ratio, float warp)
     {
-        using RB = RubberBand::RubberBandStretcher;
-        RB::Options o = RB::OptionProcessRealTime | RB::OptionFormantPreserved | RB::OptionChannelsTogether;
-        if (q == Quality::Formant) o |= RB::OptionEngineFiner | RB::OptionWindowShort;
-        else                       o |= RB::OptionEngineFaster | RB::OptionPitchHighConsistency;
-        return std::make_unique<RB> ((size_t) sr, (size_t) ch, o);
+        const bool identity = std::abs (ratio - 1.0f) < 1.0e-4f && std::abs (warp - 1.0f) < 1.0e-4f;
+        const float twoPi = juce::MathConstants<float>::twoPi;
+        const float expect = twoPi * (float) hop / (float) N;   // phase advance per hop of bin 1
+        for (int c = 0; c < nc; ++c)
+        {
+            for (int i = 0; i < N; ++i) frame[(size_t) i] = inFifo[c][(size_t) ((fifoPos + i) % N)] * win[(size_t) i];
+            std::fill (frame.begin() + N, frame.end(), 0.0f);
+            fft->performRealOnlyForwardTransform (frame.data(), true);
+            auto& lp = lastPhase[c]; auto& sp = sumPhase[c];
+            if (identity)
+            {
+                for (int k = 0; k < bins; ++k)
+                {
+                    const float ph = std::atan2 (frame[(size_t) (2 * k + 1)], frame[(size_t) (2 * k)]);
+                    lp[(size_t) k] = ph; sp[(size_t) k] = ph;   // a later shift continues from here
+                }
+            }
+            else
+            {
+                // analysis: magnitude + true frequency (in bins) of every bin
+                for (int k = 0; k < bins; ++k)
+                {
+                    const float re = frame[(size_t) (2 * k)], im = frame[(size_t) (2 * k + 1)];
+                    const float ph = std::atan2 (im, re);
+                    mag[(size_t) k] = std::sqrt (re * re + im * im);
+                    const float dev = wrap (ph - lp[(size_t) k] - expect * (float) k);
+                    lp[(size_t) k] = ph;
+                    freq[(size_t) k] = (float) k + dev / expect;
+                }
+                // spectral envelope, "true envelope" style: smooth the log spectrum through its cepstrum, then
+                // lift it to every harmonic peak and smooth again, a few times - the curve rides the harmonic
+                // tops (a plain cepstral average sits under them and leaves the formants in the fine structure)
+                for (int k = 0; k < bins; ++k) { logMag[(size_t) k] = std::log (mag[(size_t) k] + 1.0e-9f); logEnv[(size_t) k] = logMag[(size_t) k]; }
+                for (int it = 0; it < kEnvIters; ++it)
+                {
+                    for (int k = 0; k < bins; ++k) { cep[(size_t) (2 * k)] = it == 0 ? logMag[(size_t) k] : juce::jmax (logMag[(size_t) k], logEnv[(size_t) k]); cep[(size_t) (2 * k + 1)] = 0.0f; }
+                    fft->performRealOnlyInverseTransform (cep.data());
+                    for (int q = lifter + 1; q < N - lifter; ++q) cep[(size_t) q] = 0.0f;
+                    std::fill (cep.begin() + N, cep.end(), 0.0f);
+                    fft->performRealOnlyForwardTransform (cep.data(), true);
+                    for (int k = 0; k < bins; ++k) logEnv[(size_t) k] = cep[(size_t) (2 * k)];
+                }
+                for (int k = 0; k < bins; ++k) env[(size_t) k] = std::exp (logEnv[(size_t) k]);
+                // move the fine structure by the pitch ratio
+                std::fill (flatOut.begin(), flatOut.end(), 0.0f); std::fill (freqOut.begin(), freqOut.end(), 0.0f);
+                for (int k = 0; k < bins; ++k)
+                {
+                    const int j = (int) std::lround ((float) k * ratio);
+                    if (j < 0 || j >= bins) continue;
+                    const float flat = mag[(size_t) k] / juce::jmax (1.0e-9f, env[(size_t) k]);
+                    if (flat > flatOut[(size_t) j]) freqOut[(size_t) j] = freq[(size_t) k] * ratio;   // the strongest source sets the frequency
+                    flatOut[(size_t) j] += flat;
+                }
+                // synthesis: fine structure x envelope (stretched by the formant ratio), accumulated phase
+                for (int k = 0; k < bins; ++k)
+                {
+                    const float src = (float) k / warp;   // envelope read here: formants move up when warp > 1
+                    float le;
+                    if (src >= (float) (bins - 1)) le = logEnv[(size_t) (bins - 1)];
+                    else { const int k0 = (int) src; const float u = src - (float) k0; le = logEnv[(size_t) k0] * (1.0f - u) + logEnv[(size_t) k0 + 1] * u; }
+                    const float m = flatOut[(size_t) k] * std::exp (le);
+                    const float f = flatOut[(size_t) k] > 0.0f ? freqOut[(size_t) k] : (float) k;
+                    float& acc = sp[(size_t) k];
+                    acc = wrap (acc + expect * f);
+                    frame[(size_t) (2 * k)] = m * std::cos (acc); frame[(size_t) (2 * k + 1)] = m * std::sin (acc);
+                }
+            }
+            fft->performRealOnlyInverseTransform (frame.data());
+            auto& acc = outAcc[c];
+            const int sz = (int) acc.size(), base = outRead + 1;   // heard N samples after it entered (see Mister Smooth)
+            for (int i = 0; i < N; ++i) acc[(size_t) ((base + i) % sz)] += frame[(size_t) i] * win[(size_t) i] * olaScale;
+        }
     }
 
-    std::unique_ptr<RubberBand::RubberBandStretcher> rb;
-    juce::AudioBuffer<float> ring, scratch, inChunk;
-    double sampleRate = 48000.0, lastScale = -1.0, lastFormant = -1.0;
-    int channels = 2, latency = 0, ringSize = 0, readPos = 0, writePos = 0, underruns = 0;
+    double sampleRate = 48000.0;
+    int channels = 2, order = 11, N = 2048, hop = 256, bins = 1025, latency = 2048, extra = 0, lifter = 53;
     Quality quality = Quality::Pitch;
+    std::unique_ptr<juce::dsp::FFT> fft;
+    std::vector<float> win, frame, cep, mag, freq, env, flatOut, freqOut, logEnv, logMag;
+    std::array<std::vector<float>, kMaxCh> inFifo, outAcc, lastPhase, sumPhase, delay;
+    float olaScale = 1.0f / 3.0f;
+    int fifoPos = 0, hopCount = 0, outRead = 0, delayPos = 0;
 };
 
 // ------------------------------------------------------------ HardTune

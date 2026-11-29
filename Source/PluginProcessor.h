@@ -7,9 +7,9 @@
 #include <map>
 #include <cmath>  // For mathematical functions and constants
 #include <juce_dsp/juce_dsp.h>
-#include <rubberband/RubberBandStretcher.h>
 #include "DSPModules.h"
 #include "VoiceEngine.h"
+namespace AV3 { class NeuralChoir; }   // NeuralChoir.h (the neural singer), compiled in PluginProcessor.cpp only
 class AncientVoicesAudioProcessor  : public juce::AudioProcessor
 {
 public:
@@ -18,7 +18,6 @@ public:
     juce::ApplicationProperties& getApplicationProperties() { return appProperties; }
     // Accessor
     void applyDynamicEQ(juce::AudioBuffer<float>& buffer, int profileIndex);
-    void applyFormantShifting(juce::AudioBuffer<float>& buffer, int profileIndex);
     //==============================================================================
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
@@ -64,7 +63,29 @@ public:
     // the host's bypass: the sound delayed by the reported latency, so the track stays in time
     void processBlockBypassed (juce::AudioBuffer<float>& b, juce::MidiBuffer&) override { unlicensedDelay.process (b); }
 
+    // ---- 2.0: the neural voice (VocalScribe's singer). Message thread only. ----
+    void   neuralListen();              // LISTEN: learn the vocal on this track (stops with the transport)
+    void   neuralStop();                // stop listening now and learn what was heard
+    void   neuralClear();
+    bool   neuralListening() const;
+    bool   neuralBusy() const;
+    bool   neuralHasTake() const;
+    juce::String neuralStatus() const;
+    bool   neuralAvailable() const;      // runtime loads and a voice is installed
+    bool   neuralRuntimeOk() const;
+    int    neuralMissingMB() const;
+    void   neuralGetVoices();
+    bool   neuralInstalling() const;
+    float  neuralInstallProgress() const;
+
 private:
+    std::unique_ptr<AV3::NeuralChoir> neural;
+    std::shared_ptr<int> aliveToken { std::make_shared<int> (0) };
+    juce::AudioBuffer<float> neuralVoice;   // preallocated in prepareToPlay
+    bool neuralWasPlaying = false;
+    double blockHostSec = 0.0; bool blockHostPlaying = false;   // this block's host clock (audio thread)
+    std::atomic<float>* pNeural = nullptr; std::atomic<float>* pChant = nullptr; std::atomic<float>* pSinger = nullptr;
+    void pushNeuralRequest();
     tully::LatencyPassThrough unlicensedDelay;   // unlicensed / host-bypassed pass-through, delayed by the latency
     // Buffers to store recent audio data
     std::vector<float> lastInputSamples;
@@ -240,7 +261,6 @@ private:
     int hopSize;
     int overlapPosition;
 
-    std::unique_ptr<RubberBand::RubberBandStretcher> rubberBandStretcher;
     juce::dsp::Reverb reverb;
     juce::dsp::WaveShaper<float> distortion;
     juce::dsp::Chorus<float> chorus;
@@ -263,7 +283,6 @@ private:
     void initializeProfiles();
     void applyProfileEffects(juce::AudioBuffer<float>& buffer);
     void performPitchShifting(juce::AudioBuffer<float>& buffer, float shiftAmount);
-    void applyHarmonization(juce::AudioBuffer<float>& buffer, float harmonyAmount);
     void applyReverbEffect(juce::AudioBuffer<float>& buffer, float reverbAmount);
     void applyDistortionEffect(juce::AudioBuffer<float>& buffer, float distortionAmount);
     void applyDelayEffect(juce::AudioBuffer<float>& buffer, float delayAmount);
@@ -276,7 +295,7 @@ private:
     void applyLimiter(juce::AudioBuffer<float>& buffer);
     void applyReverserEffect(juce::AudioBuffer<float>& buffer, int reverseInterval);
     void applyStopAndGoEffect(juce::AudioBuffer<float>& buffer, int interval, float silenceRatio);
-    void adjustForSampleRate(float currentSampleRate);     std::unique_ptr<RubberBand::RubberBandStretcher> rubberBandPitchShifter;
+    void adjustForSampleRate(float currentSampleRate);
     void initializeDSPModules(const juce::dsp::ProcessSpec& spec);
     void resetDSPModules();
     // New effect methods declarations
@@ -284,7 +303,6 @@ private:
     void applySpacedOutDelay(juce::AudioBuffer<float>& buffer, float delayTimeMs, float panAmount);
     void applyInstabilityEffect(juce::AudioBuffer<float>& buffer, float instabilityDepth);
     void applyGlitchEffect(juce::AudioBuffer<float>& buffer, float glitchAmount);
-    void applyRubberBandPitchShift(juce::AudioBuffer<float>& buffer, float pitchShiftAmount);
     void applyAdvancedSaturation(juce::AudioBuffer<float>& buffer, float drive, float mix, float tone);
     // Declare the function here
     juce::AudioProcessorValueTreeState apvts;
@@ -348,7 +366,6 @@ private:
 
     AV::LFO              lfo1;
     AV::EnvelopeFollower envFollower;
-    AV::FormantShifter   formantShifter;
 
     // ------------------------------------------------------------
     // Session 2 DSP modules

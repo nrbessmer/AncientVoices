@@ -11,3 +11,6 @@ JuceLibraryCode/
 *.app
 /tmp/av_build.log
 /tmp/av_rebuild.log
+build-qa/
+build-qa.log
+build-release/

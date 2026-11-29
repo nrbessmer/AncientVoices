@@ -161,7 +161,7 @@ public:
         title.setFont (juce::FontOptions (24.0f, juce::Font::bold));
         title.setJustificationType (juce::Justification::centred);
         info.setText ("Type the email address you bought " + prod + " with. It is checked once, then "
-                      + prod + " works offline on this Mac (up to 3 computers per purchase).", juce::dontSendNotification);
+                      + prod + " works offline on this computer (up to 3 computers per purchase, Mac or Windows).", juce::dontSendNotification);
         info.setJustificationType (juce::Justification::centred);
         info.setFont (juce::FontOptions (15.0f));
         emailBox.setTextToShowWhenEmpty ("you@example.com", juce::Colours::grey);
@@ -176,8 +176,10 @@ public:
         help.setJustificationType (juce::Justification::centred);
         help.setFont (juce::FontOptions (12.0f));
         for (auto* l : { &title, &info, &status, &help }) { l->setColour (juce::Label::textColourId, juce::Colours::white); addAndMakeVisible (l); }
-        help.setColour (juce::Label::textColourId, juce::Colour (0xff22d3ee));
-        button.setColour (juce::TextButton::buttonColourId, juce::Colour (0xffff2d95));
+        help.setColour (juce::Label::textColourId, juce::Colour (0xff9ba7b6));          // slate look (Nov 2026)
+        button.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff4c8ad6));
+        emailBox.setColour (juce::TextEditor::backgroundColourId, juce::Colour (0xff10151c));
+        emailBox.setColour (juce::TextEditor::outlineColourId, juce::Colour (0xff46536a));
         addAndMakeVisible (emailBox); addAndMakeVisible (button); addAndMakeVisible (buy);
         setAlwaysOnTop (true);
         setWantsKeyboardFocus (true);
@@ -190,9 +192,9 @@ public:
 
     void paint (juce::Graphics& g) override
     {
-        g.fillAll (juce::Colour (0xe60b0b14));
-        g.setColour (juce::Colour (0xff141427)); g.fillRoundedRectangle (card.toFloat(), 14.0f);
-        g.setColour (juce::Colour (0xffff2d95).withAlpha (0.8f)); g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 14.0f, 1.5f);
+        g.fillAll (juce::Colour (0xe61d242e));
+        g.setColour (juce::Colour (0xff232c38)); g.fillRoundedRectangle (card.toFloat(), 10.0f);
+        g.setColour (juce::Colours::white.withAlpha (0.12f)); g.drawRoundedRectangle (card.toFloat().reduced (0.5f), 10.0f, 1.0f);
     }
     void resized() override
     {

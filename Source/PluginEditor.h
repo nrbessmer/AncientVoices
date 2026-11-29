@@ -71,6 +71,17 @@ private:
     void showProfile (int globalIndex);
     void drawPanel (juce::Graphics&, juce::Rectangle<int>, const juce::String& title, juce::Colour) const;
 
+    // 2.0 NEURAL VOICE panel
+    juce::Rectangle<int> neuralArea;
+    juce::TextButton listenButton { "LISTEN" }, clearButton { "CLEAR" }, voicesButton { "GET VOICES" };
+    juce::ToggleButton neuralToggle { "Neural voice" };
+    juce::ComboBox chantCombo, singerCombo;
+    juce::Label chantLabel, singerLabel, neuralStatusLabel;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> neuralAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> chantAtt, singerAtt;
+    void updateNeuralPanel();
+    int neuralTick = 0;
+
     avui::Scope scope;
     void updateWaveforms();
     void timerCallback() override;

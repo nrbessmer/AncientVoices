@@ -185,8 +185,54 @@ AncientVoicesAudioProcessorEditor::AncientVoicesAudioProcessorEditor(AncientVoic
     footerEmailLink.setTooltip("Email info@tullyedmvibe.com");
     addAndMakeVisible(footerEmailLink);
 
+    // ---- 2.0 NEURAL VOICE: VocalScribe's neural singer sings the vocal's melody in this style
+    {
+        auto& st = audioProcessor.getAPVTS();
+        for (auto* c : { &chantCombo, &singerCombo })
+        {
+            c->setColour (juce::ComboBox::backgroundColourId, Col::panelHi);
+            c->setColour (juce::ComboBox::outlineColourId, Col::line);
+            addAndMakeVisible (*c);
+        }
+        if (auto* pc = dynamic_cast<juce::AudioParameterChoice*> (st.getParameter ("CHANT")))  chantCombo.addItemList (pc->choices, 1);
+        if (auto* ps = dynamic_cast<juce::AudioParameterChoice*> (st.getParameter ("SINGER"))) singerCombo.addItemList (ps->choices, 1);
+        chantAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (st, "CHANT", chantCombo);
+        singerAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (st, "SINGER", singerCombo);
+        neuralAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (st, "NEURAL", neuralToggle);
+        chantCombo.setTooltip ("What the choir sings. Auto picks a chant that suits the style (Kyrie, Om, Ah, Alleluia...).");
+        singerCombo.setTooltip ("Which neural singer sings it. Auto picks one for the style (female singers for a high vocal, where installed).");
+        neuralToggle.setTooltip ("On: once a take is learned, the neural singer is the voice. Off: the live voice engine, as in 1.x.");
+        for (auto* l : { &chantLabel, &singerLabel })
+        {
+            l->setFont (juce::FontOptions (11.0f, juce::Font::bold));
+            l->setColour (juce::Label::textColourId, Col::dim);
+            addAndMakeVisible (*l);
+        }
+        chantLabel.setText ("CHANT", juce::dontSendNotification);
+        singerLabel.setText ("SINGER", juce::dontSendNotification);
+        neuralToggle.setColour (juce::ToggleButton::textColourId, Col::text);
+        neuralToggle.setColour (juce::ToggleButton::tickColourId, Col::pink);
+        addAndMakeVisible (neuralToggle);
+
+        listenButton.setTooltip ("Press, then play your vocal in the DAW. When the playhead stops, the melody is learned and the neural choir sings it.");
+        listenButton.onClick = [this] { if (audioProcessor.neuralListening()) audioProcessor.neuralStop(); else audioProcessor.neuralListen(); updateNeuralPanel(); };
+        clearButton.setTooltip ("Forget the learned take (the live voice engine is heard again).");
+        clearButton.onClick = [this] { audioProcessor.neuralClear(); updateNeuralPanel(); };
+        voicesButton.setTooltip ("Download the neural voices once (shared with VocalScribe).");
+        voicesButton.onClick = [this] { audioProcessor.neuralGetVoices(); updateNeuralPanel(); };
+        for (auto* b : { &listenButton, &clearButton, &voicesButton }) addAndMakeVisible (*b);
+        listenButton.setColour (juce::TextButton::buttonColourId, Col::pink.withAlpha (0.85f));
+        listenButton.setColour (juce::TextButton::textColourOffId, juce::Colours::white);
+
+        neuralStatusLabel.setFont (juce::FontOptions (12.0f));
+        neuralStatusLabel.setColour (juce::Label::textColourId, Col::text);
+        neuralStatusLabel.setMinimumHorizontalScale (0.8f);
+        addAndMakeVisible (neuralStatusLabel);
+        updateNeuralPanel();
+    }
+
     startTimerHz(30);
-    setSize(900, 620);
+    setSize(900, 744);
 
     tully::addActivation (*this);   // activation screen until this Mac is licensed
 }
@@ -335,6 +381,26 @@ void AncientVoicesAudioProcessorEditor::resized()
     }
     area.removeFromTop(10);
 
+    // NEURAL VOICE panel
+    neuralArea = area.removeFromTop(114);
+    {
+        auto r = neuralArea.reduced(16, 0).withTrimmedTop(36).withTrimmedBottom(10);
+        auto row = r.removeFromTop(40);
+        listenButton.setBounds(row.removeFromLeft(110).reduced(0, 4));
+        row.removeFromLeft(10);
+        auto c1 = row.removeFromLeft(220); chantLabel.setBounds(c1.removeFromTop(14)); chantCombo.setBounds(c1.withTrimmedTop(2));
+        row.removeFromLeft(10);
+        auto c2 = row.removeFromLeft(220); singerLabel.setBounds(c2.removeFromTop(14)); singerCombo.setBounds(c2.withTrimmedTop(2));
+        row.removeFromLeft(10);
+        voicesButton.setBounds(row.removeFromRight(110).reduced(0, 4));
+        clearButton.setBounds(row.removeFromRight(70).reduced(0, 4));
+        row.removeFromRight(6);
+        neuralToggle.setBounds(row.reduced(0, 6));
+        r.removeFromTop(6);
+        neuralStatusLabel.setBounds(r);
+    }
+    area.removeFromTop(10);
+
     // CONTROLS panel: 6 knobs across
     controlsArea = area.removeFromTop(160);
     {
@@ -384,7 +450,7 @@ void AncientVoicesAudioProcessorEditor::paint(juce::Graphics& g)
     g.drawText("ANCIENT VOICES", tx, headerArea.getY() + 4, 300, 30, juce::Justification::left);
     g.setColour(Col::dim);
     g.setFont(juce::FontOptions(11.5f));
-    g.drawText(juce::String::fromUTF8("Vocal transformer  \xc2\xb7  Sumerian, Egyptian and Mesopotamian voices and choirs"),
+    g.drawText(juce::String::fromUTF8("Neural choir  \xc2\xb7  Sumerian, Egyptian and Mesopotamian voices and choirs"),
                tx, headerArea.getY() + 32, 520, 16, juce::Justification::left);
 
     g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
@@ -395,13 +461,34 @@ void AncientVoicesAudioProcessorEditor::paint(juce::Graphics& g)
                juce::Justification::right);
 
     drawPanel(g, voiceArea,    "VOICE",    Col::pink);
+    drawPanel(g, neuralArea,   "NEURAL VOICE", Col::pink);
     drawPanel(g, controlsArea, "SHAPE",    Col::cyan);
     drawPanel(g, scopeArea,    "SIGNAL",   Col::cyan);
+}
+
+void AncientVoicesAudioProcessorEditor::updateNeuralPanel()
+{
+    const bool listening = audioProcessor.neuralListening();
+    listenButton.setButtonText (listening ? "STOP" : "LISTEN");
+    const bool avail = audioProcessor.neuralAvailable();
+    const bool installing = audioProcessor.neuralInstalling();
+    voicesButton.setVisible (! avail || audioProcessor.neuralMissingMB() > 0);
+    voicesButton.setEnabled (! installing && audioProcessor.neuralRuntimeOk());
+    voicesButton.setButtonText (installing ? juce::String (juce::roundToInt (audioProcessor.neuralInstallProgress() * 100.0f)) + "%"
+                                           : juce::String ("GET VOICES"));
+    clearButton.setEnabled (audioProcessor.neuralHasTake() || audioProcessor.neuralBusy());
+    auto s = audioProcessor.neuralStatus();
+    if (! avail && ! installing && audioProcessor.neuralRuntimeOk())
+        s = "The neural voices are not installed yet: press GET VOICES (one download of about "
+            + juce::String (audioProcessor.neuralMissingMB()) + " MB, shared with VocalScribe).";
+    if (installing) s = "Downloading the neural voices...";
+    if (neuralStatusLabel.getText() != s) neuralStatusLabel.setText (s, juce::dontSendNotification);
 }
 
 void AncientVoicesAudioProcessorEditor::timerCallback()
 {
     updateWaveforms();
+    if (++neuralTick % 6 == 0) updateNeuralPanel();
     if (auto* v = audioProcessor.getAPVTS().getRawParameterValue("PROFILE_INDEX")) {
         const int cur = (int) v->load();
         if (presetCombo.getSelectedId() - 1 != cur)

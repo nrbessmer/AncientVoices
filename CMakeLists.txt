@@ -68,6 +68,7 @@ target_compile_definitions(AncientVoices PUBLIC
     JUCE_DISPLAY_SPLASH_SCREEN=0
 )
 
+if(NOT MSVC)   # clang/gcc warning flags (MSVC reads -W as /W and fails)
 target_compile_options(AncientVoices PRIVATE
     -Wno-sign-conversion
     -Wno-conversion
@@ -79,6 +80,7 @@ target_compile_options(AncientVoices PRIVATE
     -Wno-pedantic
     -Wno-deprecated
 )
+endif()
 
 target_link_libraries(AncientVoices
     PRIVATE
